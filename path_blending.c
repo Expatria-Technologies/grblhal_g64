@@ -56,7 +56,7 @@
 #include "grbl/state_machine.h"
 #include "grbl/stepper.h"
 
-#if defined(KINEMATICS_API) || ENABLE_JERK_ACCELERATION
+#ifdef KINEMATICS_API
 #define BLENDING_SUPPORTED 0 // Not verified, motion is passed through unchanged.
 #else
 #define BLENDING_SUPPORTED 1
