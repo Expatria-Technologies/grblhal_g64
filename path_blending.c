@@ -32,6 +32,9 @@
     distance corner to arc    R * (1 - s) / s
     speed limit               v = sqrt(0.866 * a * R)
 
+  Lines that are within the G64 Q tolerance of a single line are merged first. The corner at the end of a line that can
+  still be extended is not known, so then up to two lines are held: "held" is complete, "pending" may be extended.
+
   0.866 leaves half of the acceleration for speed changes along the arc: 0.866^2 + 0.5^2 = 1.
 */
 
@@ -66,6 +69,7 @@
 
 typedef struct {
     bool active;
+    bool blended;                   // The start has been moved by a blend.
     float start[N_AXIS];            // Start of what remains of the line.
     float end[N_AXIS];
     float unit_vec[N_AXIS];
@@ -78,13 +82,17 @@ typedef struct {
     float trim;                     // Length removed from each line.
     float angle;                    // Change of direction.
     float max_rate;
+    float min_length;               // Shortest line that can be used without slowing down.
     uint_fast16_t chords;
 } blend_t;
 
 static bool releasing = false;
 static volatile bool discard = false;   // Set on reset, may be from an interrupt context.
 static float position[N_AXIS];          // End of the last motion received.
-static held_line_t held = {0};
+static held_line_t held = {0};          // Complete, waiting for the next line to blend with.
+static held_line_t pending = {0};       // Follows the held line, more lines may be merged into it.
+static float merged[PATH_BLENDING_MAX_MERGE][3]; // Programmed end points inside the pending line.
+static uint_fast16_t n_merged = 0;
 static struct {
     output_command_t *output_commands;
     char *message;
@@ -143,6 +151,11 @@ static void check_discard (void)
         if(held.active) {
             held.active = false;
             carry_add(&held.plan_data);
+        }
+
+        if(pending.active) {
+            pending.active = false;
+            carry_add(&pending.plan_data);
         }
 
         carry.output_commands = gc_clear_output_commands(carry.output_commands);
@@ -289,8 +302,14 @@ static bool plan_blend (const held_line_t *a, const held_line_t *b, blend_t *ble
     if(chord_error < radius)
         chords = ceilf(blend->angle / (2.0f * acosf(1.0f - chord_error / radius)));
 
-    // Directions are not accurate for chords of a few steps.
-    chords = fminf(chords, blend->angle * radius / (axis_minimum(a, b, false) * (float)PATH_BLENDING_MIN_CHORD_STEPS));
+    // The planner uses directions calculated from whole steps. For short lines these are off by up to about 1 / steps radians,
+    // which limits the junction speed to steps * sqrt(8 * acceleration * junction deviation). Use a margin of 50%.
+    float speed = fminf(sqrtf(NORMAL_ACCEL_RATIO * acceleration * radius), a->plan_data.condition.rapid_motion
+                                                                            ? rate
+                                                                            : fmaxf(a->plan_data.feed_rate, b->plan_data.feed_rate));
+    blend->min_length = axis_minimum(a, b, false) * fmaxf((float)PATH_BLENDING_MIN_CHORD_STEPS,
+                                                           1.5f * speed / sqrtf(8.0f * axis_minimum(a, b, true) * settings.junction_deviation));
+    chords = fminf(chords, blend->angle * radius / blend->min_length);
     chords = fminf(chords, (float)PATH_BLENDING_MAX_CHORDS);
     blend->chords = chords < 1.0f ? 1 : (uint_fast16_t)chords;
 
@@ -332,10 +351,24 @@ static status_code_t output_blend (held_line_t *next, const blend_t *blend)
         next->start[idx] = corner[idx] + blend->trim * next->unit_vec[idx];
     }
 
-    memcpy(held.end, target, sizeof(target));
+    // Leave out what remains of the line if it is too short to be of use and leaving it out makes no difference to the path.
+    float remainder[3];
+    for(idx = 0; idx < 3; idx++)
+        remainder[idx] = target[idx] - held.start[idx];
 
-    if((status = release_held()) != Status_Handled)
-        return status;
+    float remaining = dot(remainder, held.unit_vec);
+
+    if(held.blended && remaining < blend->min_length &&
+        remaining * sinf(blend->angle / (2.0f * (float)blend->chords)) <= settings.arc_tolerance) {
+        held.active = false;
+        carry_add(&held.plan_data);
+    } else {
+        memcpy(held.end, target, sizeof(target));
+        if((status = release_held()) != Status_Handled)
+            return status;
+    }
+
+    next->blended = true;
 
     float start[3];
     memcpy(start, target, sizeof(start));
@@ -359,10 +392,86 @@ static status_code_t output_blend (held_line_t *next, const blend_t *blend)
     return Status_Handled;
 }
 
+// Completes the pending line, and outputs the one before it.
+static status_code_t complete_pending (void)
+{
+    if(!pending.active)
+        return Status_Handled;
+
+    blend_t blend;
+    status_code_t status;
+
+    pending.active = false;
+
+    if(held.active && can_blend(&held, &pending) && plan_blend(&held, &pending, &blend))
+        status = output_blend(&pending, &blend);
+    else
+        status = release_held();
+
+    if(status == Status_Handled) {
+        held = pending;
+        held.active = true;
+    } else
+        carry_add(&pending.plan_data); // Aborted, freed later.
+
+    return status;
+}
+
+// Extends the pending line to the end of the next if all points between stay within the G64 Q tolerance.
+static bool merge_line (const held_line_t *next)
+{
+    if(!pending.active || n_merged == PATH_BLENDING_MAX_MERGE || next->plan_data.condition.rapid_motion)
+        return false;
+
+    // Output commands and messages belong to the start of a line.
+    if(next->plan_data.output_commands || next->plan_data.message || !can_blend(&pending, next))
+        return false;
+
+    if(next->plan_data.cam_tolerance != pending.plan_data.cam_tolerance || next->plan_data.path_tolerance != pending.plan_data.path_tolerance ||
+        next->plan_data.feed_rate != pending.plan_data.feed_rate || next->plan_data.spindle.rpm != pending.plan_data.spindle.rpm ||
+         next->plan_data.offset_id != pending.plan_data.offset_id)
+        return false;
+
+    uint_fast8_t idx;
+    float line[3], length_sqr;
+
+    for(idx = 0; idx < 3; idx++)
+        line[idx] = next->end[idx] - pending.start[idx];
+
+    if((length_sqr = dot(line, line)) < pending.length * pending.length) // Turning back.
+        return false;
+
+    memcpy(merged[n_merged], pending.end, sizeof(merged[0]));
+
+    for(uint_fast16_t i = 0; i <= n_merged; i++) {
+
+        float offset[3];
+
+        for(idx = 0; idx < 3; idx++)
+            offset[idx] = merged[i][idx] - pending.start[idx];
+
+        float along = fminf(fmaxf(dot(offset, line) / length_sqr, 0.0f), 1.0f);
+
+        for(idx = 0; idx < 3; idx++)
+            offset[idx] -= along * line[idx];
+
+        if(dot(offset, offset) > pending.plan_data.cam_tolerance * pending.plan_data.cam_tolerance)
+            return false;
+    }
+
+    n_merged++;
+    pending.length = sqrtf(length_sqr);
+    memcpy(pending.end, next->end, sizeof(pending.end));
+    for(idx = 0; idx < 3; idx++)
+        pending.unit_vec[idx] = line[idx] / pending.length;
+
+    return true;
+}
+
 // Get the start of the next motion. If the last motion was not output from here then the planner has it.
 static void update_start_position (void)
 {
-    if(!held.active) {
+    if(!held.active && !pending.active) {
 
         uint_fast8_t idx = N_AXIS;
         float *planned = plan_get_position();
@@ -395,11 +504,24 @@ static bool is_blendable (const float *target, const plan_line_data_t *plan_data
 
 #endif // BLENDING_SUPPORTED
 
+// Outputs all motion that is held back.
+static status_code_t release_all (void)
+{
+#if BLENDING_SUPPORTED
+    status_code_t status;
+
+    if((status = complete_pending()) != Status_Handled)
+        return status;
+#endif
+
+    return release_held();
+}
+
 static status_code_t pass_through (float *target, plan_line_data_t *plan_data)
 {
     status_code_t status;
 
-    if((status = release_held()) == Status_Handled) {
+    if((status = release_all()) == Status_Handled) {
         memcpy(position, target, sizeof(position));
         status = output_line(target, plan_data);
         // The parser keeps what could not be used.
@@ -431,11 +553,17 @@ static status_code_t blend_line (float *target, plan_line_data_t *plan_data)
         next.unit_vec[idx] = target[idx] - position[idx];
     } while(idx);
 
-    // Leave motion too short to have a direction, and the alarm for motion outside of the machine limits, to the core.
-    if((next.length = sqrtf(dot(next.unit_vec, next.unit_vec))) * settings.axis[X_AXIS].steps_per_mm < 1.0f ||
-        !(plan_data->condition.target_validated
-           ? plan_data->condition.target_valid
-           : grbl.check_travel_limits(target, sys.soft_limits, true, &sys.work_envelope)))
+    next.length = sqrtf(dot(next.unit_vec, next.unit_vec));
+
+    // Repeated points should not interrupt the path.
+    if(next.length == 0.0f && pending.active && plan_data->output_commands == NULL && plan_data->message == NULL &&
+        plan_data->spindle.rpm == pending.plan_data.spindle.rpm)
+        return Status_Handled;
+
+    // Leave the alarm for motion outside of the machine limits to the core.
+    if(next.length == 0.0f || !(plan_data->condition.target_validated
+                                 ? plan_data->condition.target_valid
+                                 : grbl.check_travel_limits(target, sys.soft_limits, true, &sys.work_envelope)))
         return pass_through(target, plan_data);
 
     idx = 3;
@@ -445,12 +573,9 @@ static status_code_t blend_line (float *target, plan_line_data_t *plan_data)
 
     memcpy(next.start, position, sizeof(position));
     memcpy(next.end, target, sizeof(position));
-    memcpy(position, target, sizeof(position));
 
     next.plan_data = *plan_data;
     next.plan_data.condition.target_valid = next.plan_data.condition.target_validated = On;
-    plan_data->message = NULL;
-    plan_data->output_commands = NULL;
 
     // Inverse time feed rate is for the complete line.
     if(next.plan_data.condition.inverse_time) {
@@ -458,20 +583,28 @@ static status_code_t blend_line (float *target, plan_line_data_t *plan_data)
         next.plan_data.feed_rate *= next.length;
     }
 
-    blend_t blend;
+    if(merge_line(&next)) {
+        memcpy(position, target, sizeof(position));
+        return Status_Handled;
+    }
+
+    // Too short to have a direction.
+    if(next.length * settings.axis[X_AXIS].steps_per_mm < 1.0f)
+        return pass_through(target, plan_data);
+
     status_code_t status;
 
-    if(held.active && can_blend(&held, &next) && plan_blend(&held, &next, &blend))
-        status = output_blend(&next, &blend);
-    else
-        status = release_held();
+    if((status = complete_pending()) != Status_Handled)
+        return status;
 
-    if(status == Status_Handled)
-        held = next;
-    else
-        carry_add(&next.plan_data); // Aborted, freed later.
+    memcpy(position, target, sizeof(position));
+    plan_data->message = NULL;
+    plan_data->output_commands = NULL;
 
-    return status;
+    pending = next;
+    n_merged = 0;
+
+    return pending.plan_data.cam_tolerance > 0.0f && !pending.plan_data.condition.rapid_motion ? Status_Handled : complete_pending();
 
 #else
     return pass_through(target, plan_data);
@@ -480,19 +613,59 @@ static status_code_t blend_line (float *target, plan_line_data_t *plan_data)
 
 #if BLENDING_SUPPORTED
 
-// Returns true if mc_arc() would output the arc as a single line.
-static bool is_single_chord (const float *target, const float *start, const float *offset, float radius, plane_t plane, int32_t turns)
+// Returns the angle of the arc, positive in the direction of motion.
+static float arc_angle (const float *target, const float *start, const float *offset, plane_t plane, int32_t turns)
+{
+    float r0x = -offset[plane.axis_0], r0y = -offset[plane.axis_1];
+    float r1x = target[plane.axis_0] - start[plane.axis_0] + r0x, r1y = target[plane.axis_1] - start[plane.axis_1] + r0y;
+    float angle = atan2f(r0x * r1y - r0y * r1x, r0x * r1x + r0y * r1y);
+
+    if(turns < 0)
+        angle = -angle;
+
+    return angle <= 1e-4f ? angle + 2.0f * (float)M_PI : angle; // No angle is a full circle.
+}
+
+// Outputs the arc as lines if this is allowed by the tolerances. Returns false if not.
+static bool arc_to_lines (float *target, plan_line_data_t *plan_data, const float *start, const float *offset, float radius,
+                           plane_t plane, int32_t turns, status_code_t *status)
 {
     if(turns != 1 && turns != -1)
         return false;
 
-    float r0x = -offset[plane.axis_0], r0y = -offset[plane.axis_1];
-    float r1x = target[plane.axis_0] - start[plane.axis_0] + r0x, r1y = target[plane.axis_1] - start[plane.axis_1] + r0y;
-    float angle = atan2f(r0x * r1y - r0y * r1x, r0x * r1x + r0y * r1y) * (float)turns;
+    update_start_position();
 
-    // Less than half a turn, larger angles are never a single chord unless the arc is tiny. A full circle has an angle of 0.
-    return angle > 1e-4f && (2.0f * radius <= settings.arc_tolerance ||
-                              0.5f * angle * radius < 2.0f * sqrtf(settings.arc_tolerance * (2.0f * radius - settings.arc_tolerance)));
+    if(!is_blendable(target, plan_data))
+        return false;
+
+    float angle = arc_angle(target, start, offset, plane, turns);
+
+    // A single line if mc_arc() would do the same.
+    if(2.0f * radius <= settings.arc_tolerance ||
+        0.5f * angle * radius < 2.0f * sqrtf(settings.arc_tolerance * (2.0f * radius - settings.arc_tolerance))) {
+        *status = blend_line(target, plan_data);
+        return true;
+    }
+
+    // Two lines for a shallow arc in the XY plane, for merging. As LinuxCNC does.
+    if(plane.axis_linear != Z_AXIS || radius * (1.0f - cosf(0.5f * angle)) >= plan_data->cam_tolerance)
+        return false;
+
+    float middle[N_AXIS], half = turns < 0 ? -0.5f * angle : 0.5f * angle, cos_half = cosf(half), sin_half = sinf(half);
+    float rx = -offset[plane.axis_0], ry = -offset[plane.axis_1];
+
+    memcpy(middle, target, sizeof(middle));
+    middle[plane.axis_0] = start[plane.axis_0] - rx + rx * cos_half - ry * sin_half;
+    middle[plane.axis_1] = start[plane.axis_1] - ry + rx * sin_half + ry * cos_half;
+    middle[plane.axis_linear] = 0.5f * (start[plane.axis_linear] + target[plane.axis_linear]);
+
+    if(plan_data->condition.inverse_time)
+        plan_data->feed_rate *= 2.0f; // Each line takes half the time.
+
+    if((*status = blend_line(middle, plan_data)) == Status_Handled)
+        *status = blend_line(target, plan_data);
+
+    return true;
 }
 
 #endif
@@ -505,15 +678,12 @@ static status_code_t blend_arc (float *target, plan_line_data_t *plan_data, floa
 
 #if BLENDING_SUPPORTED
 
-    if(is_single_chord(target, start, offset, radius, plane, turns)) {
-        update_start_position();
-        if(is_blendable(target, plan_data))
-            return blend_line(target, plan_data);
-    }
+    if(arc_to_lines(target, plan_data, start, offset, radius, plane, turns, &status))
+        return status;
 
 #endif
 
-    if((status = release_held()) == Status_Handled) {
+    if((status = release_all()) == Status_Handled) {
 
         memcpy(position, target, sizeof(position));
         carry_take(plan_data);
@@ -525,6 +695,8 @@ static status_code_t blend_arc (float *target, plan_line_data_t *plan_data, floa
 
     return status;
 }
+
+#if BLENDING_SUPPORTED
 
 // Returns true when what is left in the planner buffer is only just enough to not have to slow down because of the held line.
 static bool is_running_out (void)
@@ -547,6 +719,8 @@ static bool is_running_out (void)
     return queued <= needed;
 }
 
+#endif
+
 static void onMotionFlush (motion_flush_t reason)
 {
     if(on_motion_flush)
@@ -556,8 +730,17 @@ static void onMotionFlush (motion_flush_t reason)
 
         check_discard();
 
-        if(held.active && (reason != MotionFlush_InputIdle || is_running_out()))
-            release_held();
+        if(reason != MotionFlush_InputIdle)
+            release_all();
+#if BLENDING_SUPPORTED
+        else {
+            // The held line first, this may be enough.
+            if(pending.active && is_running_out())
+                complete_pending();
+            if(held.active && is_running_out())
+                release_held();
+        }
+#endif
     }
 }
 

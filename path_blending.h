@@ -21,7 +21,7 @@
 
 #pragma once
 
-#define PATH_BLENDING_VERSION "0.01"
+#define PATH_BLENDING_VERSION "0.02"
 
 // Shortest line, in steps, used for approximating blend arcs. The direction of shorter lines is not accurate enough.
 #ifndef PATH_BLENDING_MIN_CHORD_STEPS
@@ -31,6 +31,11 @@
 // Maximum number of lines, and planner blocks, used for a blend arc.
 #ifndef PATH_BLENDING_MAX_CHORDS
 #define PATH_BLENDING_MAX_CHORDS 16
+#endif
+
+// Maximum number of lines that can be merged into one by G64 Q, less one. Each requires 12 bytes of RAM.
+#ifndef PATH_BLENDING_MAX_MERGE
+#define PATH_BLENDING_MAX_MERGE 50
 #endif
 
 void path_blending_init (void);
