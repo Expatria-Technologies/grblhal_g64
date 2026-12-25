@@ -18,7 +18,9 @@ The path can be up to `P` + `Q` from the programmed one. Lines are merged if the
 
 These are passed on unchanged: arcs, moves with rotary or other extra axes, corners between a rapid and a feed move, spindle synchronized moves, constant surface speed, and laser moves where the power changes. `G61`, `G61.1` and `G64` are rejected while cutter compensation (`G41`/`G42`) is on.
 
-Blending is off if `$11` (junction deviation) is 0, and in builds with kinematics other than cartesian or with jerk limited acceleration.
+Blending is off if `$11` (junction deviation) is 0, and in builds with kinematics other than cartesian.
+
+With jerk limited acceleration (`ENABLE_JERK_ACCELERATION`) the speed changes along a blend are jerk limited, but the change of direction where the arc starts and ends is not.
 
 Merging keeps the machine within its acceleration limits on curves made of many short lines. The planner does not limit the speed for these in `G61`, so a surfacing program may take longer with `Q` than without. Merging helps when the planner buffer is too short for the length of the lines.
 
