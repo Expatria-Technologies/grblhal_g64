@@ -21,7 +21,7 @@
 
 #pragma once
 
-#define PATH_BLENDING_VERSION "0.02"
+#define PATH_BLENDING_VERSION "0.03"
 
 // Shortest line, in steps, used for approximating blend arcs. The direction of shorter lines is not accurate enough.
 #ifndef PATH_BLENDING_MIN_CHORD_STEPS
